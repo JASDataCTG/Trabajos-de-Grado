@@ -6,6 +6,7 @@ import { Modal } from '../components/Modal';
 import { ConfirmationDialog } from '../components/ConfirmationDialog';
 import { PlusIcon, EditIcon, TrashIcon, SearchIcon } from '../components/Icons';
 import { useAuth } from '../contexts/AuthContext';
+import { getTeacherGradingAccessForProject, isGradingRoleName } from '../utils/roles';
 
 const ProjectForm: React.FC<{
     project: Partial<Project> | null;
@@ -350,50 +351,22 @@ const ProjectForm: React.FC<{
         return found ? found.name : 'Estudiante no encontrado';
     };
 
-    const userReviewerIndex = useMemo(() => {
-        if (!user || !user.teacherId || !project?.id) return null;
-        
-        // Find all assignments for this project
-        const projectAssignments = allProjectTeachers.filter(pt => pt.projectId === project.id);
-        
-        // Find those corresponding to evaluator/jury/reviewer role
-        const evaluatorAssignments = projectAssignments.filter(pt => {
-            const roleName = roles.find(rol => rol.id === pt.roleId)?.name || '';
-            return roleName && (
-                roleName.toLowerCase().includes('evaluador') || 
-                roleName.toLowerCase().includes('jurado') || 
-                roleName.toLowerCase().includes('revisor')
-            );
-        });
-        
-        // Let's check list of user's roles on this project
-        const userSpecificAssignments = evaluatorAssignments.filter(ea => ea.teacherId === user.teacherId);
-        if (userSpecificAssignments.length === 0) return null;
-        
-        // Check if role contains '1' or '2'
-        const hasRol1 = userSpecificAssignments.some(ea => {
-            const rName = roles.find(rol => rol.id === ea.roleId)?.name || '';
-            return rName.includes('1');
-        });
-        const hasRol2 = userSpecificAssignments.some(ea => {
-            const rName = roles.find(rol => rol.id === ea.roleId)?.name || '';
-            return rName.includes('2');
-        });
-        
-        if (hasRol1) return 1;
-        if (hasRol2) return 2;
-        
-        // If it doesn't specify '1' or '2' explicitly, sort deterministicly by teacherName/ID or ID to map them
-        const sortedEvaluators = [...evaluatorAssignments].sort((a, b) => a.teacherId.localeCompare(b.teacherId));
-        const userIndex = sortedEvaluators.findIndex(ea => ea.teacherId === user.teacherId);
-        if (userIndex !== -1) {
-            return userIndex + 1; // 1 or 2
+    const teacherGradingAccess = useMemo(() => {
+        if (!user || !user.teacherId || !project?.id) {
+            return {
+                canGrade: false,
+                canGradeReviewer1: false,
+                canGradeReviewer2: false,
+                reviewerSlot: null,
+                isTutorRole: false,
+                roleLabel: null
+            };
         }
-        return null;
+        return getTeacherGradingAccessForProject(project.id, allProjectTeachers, roles, user.teacherId);
     }, [user, project?.id, allProjectTeachers, roles]);
 
-    const canGradeReviewer1 = isAdmin || userReviewerIndex === 1;
-    const canGradeReviewer2 = isAdmin || userReviewerIndex === 2;
+    const canGradeReviewer1 = isAdmin || teacherGradingAccess.canGradeReviewer1;
+    const canGradeReviewer2 = isAdmin || teacherGradingAccess.canGradeReviewer2;
 
     // Búsqueda en tiempo real para Estudiantes
     const filteredStudentsList = useMemo(() => {
@@ -1105,11 +1078,7 @@ export const ProjectsPage: React.FC = () => {
                 }).filter(Boolean);
                 
                 const canEdit = userRoles.some(role => role.toLowerCase().includes('director'));
-                const reviewerRole = userRoles.find(role => 
-                    role.toLowerCase().includes('evaluador') || 
-                    role.toLowerCase().includes('jurado') || 
-                    role.toLowerCase().includes('revisor')
-                );
+                const reviewerRole = userRoles.find(role => isGradingRoleName(role));
                 
                 perms[project.id] = {
                     canEdit: canEdit,

@@ -4,6 +4,7 @@ import { db } from '../services/database';
 import { Project, Status, Format } from '../types';
 import { ProjectIcon, StudentIcon, TeacherIcon } from '../components/Icons';
 import { useAuth } from '../contexts/AuthContext';
+import { getTeacherGradingAccessForProject } from '../utils/roles';
 
 interface StatCardProps {
     icon: React.ReactNode;
@@ -44,45 +45,12 @@ export const DashboardPage: React.FC = () => {
     const [students, setStudents] = useState<any[]>([]);
     const [expandedProjectId, setExpandedProjectId] = useState<string | null>(null);
     const [evalForm, setEvalForm] = useState<Record<string, {
-        writtenGrade: string;
-        presentationGrade: string;
+        writtenGrade1: string;
+        presentationGrade1: string;
+        writtenGrade2: string;
+        presentationGrade2: string;
     }>>({});
     const [notification, setNotification] = useState<{ message: string; type: 'success' | 'info' } | null>(null);
-
-    const getUserReviewerIndexForProject = (projectId: string, projectTeachers: any[], roles: any[], teacherId: string) => {
-        const projectAssignments = projectTeachers.filter(pt => pt.projectId === projectId);
-        
-        const evaluatorAssignments = projectAssignments.filter(pt => {
-            const roleName = roles.find(rol => rol.id === pt.roleId)?.name || '';
-            return roleName && (
-                roleName.toLowerCase().includes('evaluador') || 
-                roleName.toLowerCase().includes('jurado') || 
-                roleName.toLowerCase().includes('revisor')
-            );
-        });
-        
-        const userSpecificAssignments = evaluatorAssignments.filter(ea => ea.teacherId === teacherId);
-        if (userSpecificAssignments.length === 0) return null;
-        
-        const hasRol1 = userSpecificAssignments.some(ea => {
-            const rName = roles.find(rol => rol.id === ea.roleId)?.name || '';
-            return rName.includes('1');
-        });
-        const hasRol2 = userSpecificAssignments.some(ea => {
-            const rName = roles.find(rol => rol.id === ea.roleId)?.name || '';
-            return rName.includes('2');
-        });
-        
-        if (hasRol1) return 1;
-        if (hasRol2) return 2;
-        
-        const sortedEvaluators = [...evaluatorAssignments].sort((a, b) => a.teacherId.localeCompare(b.teacherId));
-        const userIndex = sortedEvaluators.findIndex(ea => ea.teacherId === teacherId);
-        if (userIndex !== -1) {
-            return userIndex + 1;
-        }
-        return null;
-    };
 
     const calculateFinalAverage = (data: Partial<Project>) => {
         const g1w = data.writtenGradeReviewer1;
@@ -156,26 +124,15 @@ export const DashboardPage: React.FC = () => {
             const projects115ForTutor = projects.filter(p => assignedProjectIds.has(p.id) && isEvaluableFormat(p.formatId));
             setEvaluations(projects115ForTutor);
 
-            // Pre-populate forms
+            // Pre-populate forms with existing grades for both reviewer slots
             const initialForm: typeof evalForm = {};
             projects115ForTutor.forEach(p => {
-                const idx = getUserReviewerIndexForProject(p.id, projectTeachers, allRoles, tutorId);
-                if (idx === 1) {
-                    initialForm[p.id] = {
-                        writtenGrade: p.writtenGradeReviewer1 !== null ? String(p.writtenGradeReviewer1) : '',
-                        presentationGrade: p.presentationGradeReviewer1 !== null ? String(p.presentationGradeReviewer1) : '',
-                    };
-                } else if (idx === 2) {
-                    initialForm[p.id] = {
-                        writtenGrade: p.writtenGradeReviewer2 !== null ? String(p.writtenGradeReviewer2) : '',
-                        presentationGrade: p.presentationGradeReviewer2 !== null ? String(p.presentationGradeReviewer2) : '',
-                    };
-                } else {
-                    initialForm[p.id] = {
-                        writtenGrade: '',
-                        presentationGrade: '',
-                    };
-                }
+                initialForm[p.id] = {
+                    writtenGrade1: p.writtenGradeReviewer1 !== null && p.writtenGradeReviewer1 !== undefined ? String(p.writtenGradeReviewer1) : '',
+                    presentationGrade1: p.presentationGradeReviewer1 !== null && p.presentationGradeReviewer1 !== undefined ? String(p.presentationGradeReviewer1) : '',
+                    writtenGrade2: p.writtenGradeReviewer2 !== null && p.writtenGradeReviewer2 !== undefined ? String(p.writtenGradeReviewer2) : '',
+                    presentationGrade2: p.presentationGradeReviewer2 !== null && p.presentationGradeReviewer2 !== undefined ? String(p.presentationGradeReviewer2) : '',
+                };
             });
             setEvalForm(initialForm);
         }
@@ -193,35 +150,56 @@ export const DashboardPage: React.FC = () => {
             const tutorId = user?.teacherId;
             if (!tutorId) return;
 
-            const idx = getUserReviewerIndexForProject(projectId, myProjectTeachers, roles, tutorId);
-            if (idx === null) {
-                alert("Como tutor no tienes permisos de evaluación directa de calificaciones cuantitativas en este proyecto.");
+            const access = getTeacherGradingAccessForProject(projectId, myProjectTeachers, roles, tutorId);
+            if (!access.canGrade) {
+                alert("No tienes permisos de evaluación asignados en este proyecto.");
                 return;
             }
 
             const formDataForProject = evalForm[projectId];
             if (!formDataForProject) return;
 
-            const wG = formDataForProject.writtenGrade.trim() === '' ? null : Number(formDataForProject.writtenGrade);
-            const pG = formDataForProject.presentationGrade.trim() === '' ? null : Number(formDataForProject.presentationGrade);
+            const parseGradeInput = (raw: string): number | null => {
+                const trimmed = raw.trim();
+                if (trimmed === '') return null;
+                return Number(trimmed);
+            };
 
-            if (wG !== null && (wG < 0 || wG > 5.0)) {
-                alert("La nota escrita debe estar entre 0.0 y 5.0");
-                return;
+            const w1 = parseGradeInput(formDataForProject.writtenGrade1);
+            const p1 = parseGradeInput(formDataForProject.presentationGrade1);
+            const w2 = parseGradeInput(formDataForProject.writtenGrade2);
+            const p2 = parseGradeInput(formDataForProject.presentationGrade2);
+
+            if (access.canGradeReviewer1) {
+                if (w1 !== null && (Number.isNaN(w1) || w1 < 0 || w1 > 5.0)) {
+                    alert("La nota escrita (Evaluador 1) debe estar entre 0.0 y 5.0");
+                    return;
+                }
+                if (p1 !== null && (Number.isNaN(p1) || p1 < 0 || p1 > 5.0)) {
+                    alert("La nota de sustentación (Evaluador 1) debe estar entre 0.0 y 5.0");
+                    return;
+                }
             }
-            if (pG !== null && (pG < 0 || pG > 5.0)) {
-                alert("La nota de sustentación debe estar entre 0.0 y 5.0");
-                return;
+            if (access.canGradeReviewer2) {
+                if (w2 !== null && (Number.isNaN(w2) || w2 < 0 || w2 > 5.0)) {
+                    alert("La nota escrita (Evaluador 2) debe estar entre 0.0 y 5.0");
+                    return;
+                }
+                if (p2 !== null && (Number.isNaN(p2) || p2 < 0 || p2 > 5.0)) {
+                    alert("La nota de sustentación (Evaluador 2) debe estar entre 0.0 y 5.0");
+                    return;
+                }
             }
 
-            // Build updated project data
+            // Build updated project data (only overwrite slots this teacher is allowed to grade)
             const updatedProject: Project = { ...proj };
-            if (idx === 1) {
-                updatedProject.writtenGradeReviewer1 = wG;
-                updatedProject.presentationGradeReviewer1 = pG;
-            } else if (idx === 2) {
-                updatedProject.writtenGradeReviewer2 = wG;
-                updatedProject.presentationGradeReviewer2 = pG;
+            if (access.canGradeReviewer1) {
+                updatedProject.writtenGradeReviewer1 = w1;
+                updatedProject.presentationGradeReviewer1 = p1;
+            }
+            if (access.canGradeReviewer2) {
+                updatedProject.writtenGradeReviewer2 = w2;
+                updatedProject.presentationGradeReviewer2 = p2;
             }
 
             // Calculate overall final grade average
@@ -230,7 +208,7 @@ export const DashboardPage: React.FC = () => {
             // Save to DB
             await db.updateProject(updatedProject);
 
-            // Keep format history record for Formato 115 in sync
+            // Keep format history record in sync
             const existingHistory = await db.getProjectFormatHistory(projectId);
             const foundHistory = existingHistory.find(h => h.formatId === updatedProject.formatId);
             const hId = foundHistory ? foundHistory.id : (Date.now().toString(36) + Math.random().toString(36).substring(2));
@@ -261,11 +239,18 @@ export const DashboardPage: React.FC = () => {
         }
     };
 
-    const handleFormChange = (projectId: string, field: 'writtenGrade' | 'presentationGrade', value: string) => {
+    const handleFormChange = (
+        projectId: string,
+        field: 'writtenGrade1' | 'presentationGrade1' | 'writtenGrade2' | 'presentationGrade2',
+        value: string
+    ) => {
         setEvalForm(prev => ({
             ...prev,
             [projectId]: {
-                ...prev[projectId],
+                writtenGrade1: prev[projectId]?.writtenGrade1 ?? '',
+                presentationGrade1: prev[projectId]?.presentationGrade1 ?? '',
+                writtenGrade2: prev[projectId]?.writtenGrade2 ?? '',
+                presentationGrade2: prev[projectId]?.presentationGrade2 ?? '',
                 [field]: value
             }
         }));
@@ -360,14 +345,13 @@ export const DashboardPage: React.FC = () => {
                             const isExpanded = expandedProjectId === project.id;
                             const studentsOfProject = students.filter(s => s.projectId === project.id);
                             const tutorId = user?.teacherId || '';
-                            const reviewerIndex = getUserReviewerIndexForProject(project.id, myProjectTeachers, roles, tutorId);
-                            
-                            // Determine display role name
-                            const currentTeacherAssignment = myProjectTeachers.find(pt => pt.projectId === project.id && pt.teacherId === tutorId);
-                            const roleName = roles.find(r => r.id === currentTeacherAssignment?.roleId)?.name || 'Asignado';
+                            const gradingAccess = getTeacherGradingAccessForProject(project.id, myProjectTeachers, roles, tutorId);
+                            const roleName = gradingAccess.roleLabel || 'Asignado';
 
-                            const writtenGradeVal = evalForm[project.id]?.writtenGrade ?? '';
-                            const presentationGradeVal = evalForm[project.id]?.presentationGrade ?? '';
+                            const writtenGrade1Val = evalForm[project.id]?.writtenGrade1 ?? '';
+                            const presentationGrade1Val = evalForm[project.id]?.presentationGrade1 ?? '';
+                            const writtenGrade2Val = evalForm[project.id]?.writtenGrade2 ?? '';
+                            const presentationGrade2Val = evalForm[project.id]?.presentationGrade2 ?? '';
 
                             return (
                                 <div key={project.id} className="py-4 first:pt-0 last:pb-0 transition-all">
@@ -395,7 +379,7 @@ export const DashboardPage: React.FC = () => {
                                             <div className="text-right">
                                                 <p className="text-[8px] font-black text-uninunez-ash uppercase tracking-wider">Promedio Actual</p>
                                                 <p className={`text-base font-black font-display ${project.finalGrade !== null ? 'text-uninunez-teal' : 'text-uninunez-orange'}`}>
-                                                    {project.finalGrade?.toFixed(2) || '---'}
+                                                    {project.finalGrade !== null && project.finalGrade !== undefined ? project.finalGrade.toFixed(2) : '---'}
                                                 </p>
                                             </div>
 
@@ -415,21 +399,25 @@ export const DashboardPage: React.FC = () => {
                                     {/* Evaluation Sub-Form Panel */}
                                     {isExpanded && (
                                         <div className="mt-4 p-5 rounded-2xl bg-white border border-gray-100 shadow-inner animate-fadeIn space-y-4">
-                                            {reviewerIndex === null ? (
+                                            {!gradingAccess.canGrade ? (
                                                 <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-xl p-3 text-[10px] font-bold leading-relaxed">
-                                                    ⚠️ Su rol en este proyecto es <span className="font-black">{roleName.toUpperCase()}</span>. El ingreso directo de calificaciones está reservado para los evaluadores/jurados asignados. Puede visualizar el consolidado actual:
+                                                    ⚠️ Su rol en este proyecto es <span className="font-black">{roleName.toUpperCase()}</span>. No cuenta con permisos de calificación directa en este proyecto. Puede visualizar el consolidado actual:
+                                                </div>
+                                            ) : gradingAccess.reviewerSlot === 'both' ? (
+                                                <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-xl p-3 text-[10px] font-bold leading-relaxed">
+                                                    ✨ Usted tiene rol de <span className="font-black">{roleName.toUpperCase()}</span>. Puede registrar o actualizar las calificaciones de evaluación de este proyecto; sus notas alimentan de forma reactiva el promedio institucional definitivo.
                                                 </div>
                                             ) : (
                                                 <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-xl p-3 text-[10px] font-bold leading-relaxed">
-                                                    ✨ Usted tiene rol de <span className="font-black">{roleName.toUpperCase()}</span> (Evaluador {reviewerIndex}). Sus notas alimentan de forma reactiva el promedio institucional definitivo.
+                                                    ✨ Usted tiene rol de <span className="font-black">{roleName.toUpperCase()}</span> (Evaluador {gradingAccess.reviewerSlot}). Sus notas alimentan de forma reactiva el promedio institucional definitivo.
                                                 </div>
                                             )}
 
                                             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                                 {/* Evaluator 1 Grid Block */}
-                                                <div className={`p-4 rounded-xl border ${reviewerIndex === 1 ? 'border-uninunez-orange/40 bg-uninunez-orange/[0.02]' : 'border-gray-100 bg-gray-50/50 opacity-80'}`}>
+                                                <div className={`p-4 rounded-xl border ${gradingAccess.canGradeReviewer1 ? 'border-uninunez-orange/40 bg-uninunez-orange/[0.02]' : 'border-gray-100 bg-gray-50/50 opacity-80'}`}>
                                                     <p className="text-[10px] font-black text-uninunez-orange uppercase mb-3 flex items-center gap-1.5">
-                                                        <span className="w-1.5 h-1.5 rounded-full bg-uninunez-orange"></span> Evaluador 1 {reviewerIndex === 1 && '(Usted)'}
+                                                        <span className="w-1.5 h-1.5 rounded-full bg-uninunez-orange"></span> Evaluador 1 {gradingAccess.reviewerSlot === 1 && '(Usted)'}
                                                     </p>
                                                     <div className="grid grid-cols-2 gap-2.5">
                                                         <div>
@@ -438,10 +426,10 @@ export const DashboardPage: React.FC = () => {
                                                                 type="number" 
                                                                 step="0.1" 
                                                                 min="0.0" 
-                                                                max="5.0"
-                                                                disabled={reviewerIndex !== 1}
-                                                                value={reviewerIndex === 1 ? writtenGradeVal : (project.writtenGradeReviewer1 ?? '')}
-                                                                onChange={(e) => handleFormChange(project.id, 'writtenGrade', e.target.value)}
+                                                                max="5.0" 
+                                                                disabled={!gradingAccess.canGradeReviewer1}
+                                                                value={gradingAccess.canGradeReviewer1 ? writtenGrade1Val : (project.writtenGradeReviewer1 ?? '')}
+                                                                onChange={(e) => handleFormChange(project.id, 'writtenGrade1', e.target.value)}
                                                                 placeholder="0.00" 
                                                                 className="w-full text-xs font-bold border border-gray-200 rounded-lg p-2 bg-white"
                                                             />
@@ -452,10 +440,10 @@ export const DashboardPage: React.FC = () => {
                                                                 type="number" 
                                                                 step="0.1" 
                                                                 min="0.0" 
-                                                                max="5.0"
-                                                                disabled={reviewerIndex !== 1}
-                                                                value={reviewerIndex === 1 ? presentationGradeVal : (project.presentationGradeReviewer1 ?? '')}
-                                                                onChange={(e) => handleFormChange(project.id, 'presentationGrade', e.target.value)}
+                                                                max="5.0" 
+                                                                disabled={!gradingAccess.canGradeReviewer1}
+                                                                value={gradingAccess.canGradeReviewer1 ? presentationGrade1Val : (project.presentationGradeReviewer1 ?? '')}
+                                                                onChange={(e) => handleFormChange(project.id, 'presentationGrade1', e.target.value)}
                                                                 placeholder="0.00" 
                                                                 className="w-full text-xs font-bold border border-gray-200 rounded-lg p-2 bg-white"
                                                             />
@@ -464,9 +452,9 @@ export const DashboardPage: React.FC = () => {
                                                 </div>
 
                                                 {/* Evaluator 2 Grid Block */}
-                                                <div className={`p-4 rounded-xl border ${reviewerIndex === 2 ? 'border-uninunez-orange/40 bg-uninunez-orange/[0.02]' : 'border-gray-100 bg-gray-50/50 opacity-80'}`}>
+                                                <div className={`p-4 rounded-xl border ${gradingAccess.canGradeReviewer2 ? 'border-uninunez-orange/40 bg-uninunez-orange/[0.02]' : 'border-gray-100 bg-gray-50/50 opacity-80'}`}>
                                                     <p className="text-[10px] font-black text-uninunez-orange uppercase mb-3 flex items-center gap-1.5">
-                                                        <span className="w-1.5 h-1.5 rounded-full bg-uninunez-orange"></span> Evaluador 2 {reviewerIndex === 2 && '(Usted)'}
+                                                        <span className="w-1.5 h-1.5 rounded-full bg-uninunez-orange"></span> Evaluador 2 {gradingAccess.reviewerSlot === 2 && '(Usted)'}
                                                     </p>
                                                     <div className="grid grid-cols-2 gap-2.5">
                                                         <div>
@@ -475,10 +463,10 @@ export const DashboardPage: React.FC = () => {
                                                                 type="number" 
                                                                 step="0.1" 
                                                                 min="0.0" 
-                                                                max="5.0"
-                                                                disabled={reviewerIndex !== 2}
-                                                                value={reviewerIndex === 2 ? writtenGradeVal : (project.writtenGradeReviewer2 ?? '')}
-                                                                onChange={(e) => handleFormChange(project.id, 'writtenGrade', e.target.value)}
+                                                                max="5.0" 
+                                                                disabled={!gradingAccess.canGradeReviewer2}
+                                                                value={gradingAccess.canGradeReviewer2 ? writtenGrade2Val : (project.writtenGradeReviewer2 ?? '')}
+                                                                onChange={(e) => handleFormChange(project.id, 'writtenGrade2', e.target.value)}
                                                                 placeholder="0.00" 
                                                                 className="w-full text-xs font-bold border border-gray-200 rounded-lg p-2 bg-white"
                                                             />
@@ -489,10 +477,10 @@ export const DashboardPage: React.FC = () => {
                                                                 type="number" 
                                                                 step="0.1" 
                                                                 min="0.0" 
-                                                                max="5.0"
-                                                                disabled={reviewerIndex !== 2}
-                                                                value={reviewerIndex === 2 ? presentationGradeVal : (project.presentationGradeReviewer2 ?? '')}
-                                                                onChange={(e) => handleFormChange(project.id, 'presentationGrade', e.target.value)}
+                                                                max="5.0" 
+                                                                disabled={!gradingAccess.canGradeReviewer2}
+                                                                value={gradingAccess.canGradeReviewer2 ? presentationGrade2Val : (project.presentationGradeReviewer2 ?? '')}
+                                                                onChange={(e) => handleFormChange(project.id, 'presentationGrade2', e.target.value)}
                                                                 placeholder="0.00" 
                                                                 className="w-full text-xs font-bold border border-gray-200 rounded-lg p-2 bg-white"
                                                             />
@@ -501,7 +489,7 @@ export const DashboardPage: React.FC = () => {
                                                 </div>
                                             </div>
 
-                                            {reviewerIndex !== null && (
+                                            {gradingAccess.canGrade && (
                                                 <div className="flex justify-end pt-3">
                                                     <button 
                                                         onClick={() => handleSaveGrades(project.id)}

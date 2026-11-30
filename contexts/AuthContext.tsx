@@ -2,6 +2,7 @@
 import React, { createContext, useState, useContext, useEffect } from 'react';
 import { db, AuthFailureReason } from '../services/database';
 import { User } from '../types';
+import { isGradingRoleName } from '../utils/roles';
 
 interface AuthContextType {
   user: User | null;
@@ -85,7 +86,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (user.role !== 'teacher') return { canGrade: false, reviewerRole: null };
       
       const userRoles = await getProjectRolesForCurrentUser(projectId);
-      const reviewerRole = userRoles.find(role => role.toLowerCase().includes('evaluador'));
+      const reviewerRole = userRoles.find(role => isGradingRoleName(role));
       
       return {
           canGrade: !!reviewerRole,
