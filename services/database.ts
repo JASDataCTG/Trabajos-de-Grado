@@ -1,6 +1,6 @@
 
 import { createClient } from '@supabase/supabase-js';
-import { Project, Student, Teacher, ProjectTeacher, Format, TeacherRole, Status, Program, User, Faculty, ProjectFormatHistory } from '../types';
+import { Project, Student, Teacher, ProjectTeacher, ProjectStudent, Format, TeacherRole, Status, Program, User, Faculty, ProjectFormatHistory } from '../types';
 import { notificationService } from './notificationService';
 
 const getEnv = (key: string): string => {
@@ -143,6 +143,47 @@ const deleteLocalProjectUpdatedAt = (projectId: string): void => {
     }
 };
 
+const PROJECT_STUDENTS_STORAGE_KEY = 'uninunez_project_students';
+const PROJECT_STUDENTS_REMOVED_KEY = 'uninunez_project_students_removed';
+
+const makeProjectStudentPairKey = (projectId: string, studentId: string): string => `${projectId}::${studentId}`;
+
+const getLocalProjectStudents = (): ProjectStudent[] => {
+    try {
+        const raw = localStorage.getItem(PROJECT_STUDENTS_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+    } catch {
+        return [];
+    }
+};
+
+const saveLocalProjectStudents = (list: ProjectStudent[]): void => {
+    try {
+        localStorage.setItem(PROJECT_STUDENTS_STORAGE_KEY, JSON.stringify(list));
+    } catch {
+        // Ignore storage errors
+    }
+};
+
+const getRemovedProjectStudentKeys = (): Set<string> => {
+    try {
+        const raw = localStorage.getItem(PROJECT_STUDENTS_REMOVED_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return new Set(Array.isArray(parsed) ? parsed : []);
+    } catch {
+        return new Set();
+    }
+};
+
+const saveRemovedProjectStudentKeys = (keys: Set<string>): void => {
+    try {
+        localStorage.setItem(PROJECT_STUDENTS_REMOVED_KEY, JSON.stringify(Array.from(keys)));
+    } catch {
+        // Ignore storage errors
+    }
+};
+
 const parseTimestampMs = (val?: string | null): number => {
     if (!val) return NaN;
     const str = String(val).trim();
@@ -238,14 +279,18 @@ export const db = {
     },
 
     async getProjectContext(projectId: string) {
-        const [allStudents, allPT, allTeachers, allRoles] = await Promise.all([
+        const [allStudents, allPS, allPT, allTeachers, allRoles] = await Promise.all([
             this.getStudents(),
+            this.getProjectStudents(),
             this.getProjectTeachers(),
             this.getTeachers(),
             this.getTeacherRoles()
         ]);
         
-        const projectStudents = allStudents.filter(s => s.projectId === projectId);
+        const linkedStudentIds = new Set(
+            allPS.filter(ps => ps.projectId === projectId).map(ps => ps.studentId)
+        );
+        const projectStudents = allStudents.filter(s => linkedStudentIds.has(s.id) || s.projectId === projectId);
         const ptForProject = allPT.filter(pt => pt.projectId === projectId);
         
         const teachersWithRoles = ptForProject.map(pt => ({
@@ -395,8 +440,34 @@ export const db = {
         if (!supabase) return;
         const context = await this.getProjectContext(id);
         const { data: project } = await supabase.from('projects').select('*').eq('id', id).single();
+        const allPS = await this.getProjectStudents();
+
         await supabase.from('project_teachers').delete().eq('project_id', id);
-        await supabase.from('students').update({ project_id: null }).eq('project_id', id);
+
+        // Remove links for this deleted project without wiping other historical projects of the same students
+        try {
+            await supabase.from('project_students').delete().eq('project_id', id);
+        } catch {
+            // Ignore if project_students table does not exist yet
+        }
+        const remainingLocalPS = getLocalProjectStudents().filter(ps => ps.projectId !== id);
+        saveLocalProjectStudents(remainingLocalPS);
+
+        const remainingByStudent = new Map<string, string[]>();
+        allPS.forEach(ps => {
+            if (ps.projectId === id) return;
+            const list = remainingByStudent.get(ps.studentId) || [];
+            list.push(ps.projectId);
+            remainingByStudent.set(ps.studentId, list);
+        });
+
+        const affectedStudents = (await this.getStudents()).filter(s => s.projectId === id);
+        for (const s of affectedStudents) {
+            const fallbackProjects = remainingByStudent.get(s.id) || [];
+            const nextProjectId = fallbackProjects.length > 0 ? fallbackProjects[fallbackProjects.length - 1] : null;
+            await supabase.from('students').update({ project_id: nextProjectId }).eq('id', s.id);
+        }
+
         await supabase.from('projects').delete().eq('id', id);
         deleteLocalProjectUpdatedAt(id);
         if (project) {
@@ -852,6 +923,250 @@ export const db = {
         if (supabase) await supabase.from('project_teachers').delete().eq('project_id', projectId);
     },
 
+    // --- RELACIÓN MUCHOS A MUCHOS ESTUDIANTES <-> PROYECTOS (PRESERVA HISTORIAL) ---
+    getProjectStudents: async function(preloadedStudents?: Student[]): Promise<ProjectStudent[]> {
+        const mergedByPair = new Map<string, ProjectStudent>();
+        const removedKeys = getRemovedProjectStudentKeys();
+
+        // 1. Backfill from legacy students.project_id so historical projects are always included
+        const studentsList = preloadedStudents || await this.getStudents();
+        studentsList.forEach(s => {
+            if (!s.projectId) return;
+            const pairKey = makeProjectStudentPairKey(s.projectId, s.id);
+            if (removedKeys.has(pairKey)) return;
+            mergedByPair.set(pairKey, {
+                id: `legacy_${s.projectId}_${s.id}`,
+                projectId: s.projectId,
+                studentId: s.id,
+                programId: s.programId || null
+            });
+        });
+
+        // 2. Overlay localStorage many-to-many records
+        const localRows = getLocalProjectStudents();
+        localRows.forEach(row => {
+            if (!row.projectId || !row.studentId) return;
+            const pairKey = makeProjectStudentPairKey(row.projectId, row.studentId);
+            if (removedKeys.has(pairKey)) return;
+            mergedByPair.set(pairKey, row);
+        });
+
+        // 3. Overlay Supabase project_students table if available
+        if (supabase) {
+            try {
+                const { data, error } = await supabase
+                    .from('project_students')
+                    .select('*');
+                if (!error && data) {
+                    data.forEach((d: any) => {
+                        const projectId = d.project_id || d.projectId;
+                        const studentId = d.student_id || d.studentId;
+                        if (!projectId || !studentId) return;
+                        const pairKey = makeProjectStudentPairKey(projectId, studentId);
+                        mergedByPair.set(pairKey, {
+                            id: d.id,
+                            projectId,
+                            studentId,
+                            programId: d.program_id ?? d.programId ?? null,
+                            createdAt: d.created_at || d.createdAt
+                        });
+                    });
+                }
+            } catch (err) {
+                console.warn("Tabla project_students no disponible en Supabase, usando respaldo local + students.project_id:", err);
+            }
+        }
+
+        return Array.from(mergedByPair.values());
+    },
+
+    syncProjectStudents: async function(
+        projectId: string,
+        entries: Array<{ studentId: string; programId?: string | null }>
+    ): Promise<{ cloudSynced: boolean }> {
+        const nowIso = new Date().toISOString();
+        const allStudents = await this.getStudents();
+        const existingAllLinks = await this.getProjectStudents(allStudents);
+        const removedKeys = getRemovedProjectStudentKeys();
+
+        const targetByStudentId = new Map<string, string | null>();
+        entries.forEach(e => {
+            if (e.studentId) {
+                targetByStudentId.set(e.studentId, e.programId ?? null);
+            }
+        });
+
+        // Build complete map of all links preserving EVERY historical project link
+        const linksByPair = new Map<string, ProjectStudent>();
+        existingAllLinks.forEach(link => {
+            linksByPair.set(makeProjectStudentPairKey(link.projectId, link.studentId), link);
+        });
+
+        // Snapshot any historical students.project_id BEFORE modifying anything
+        const historicalSnapshotsToUpsert: ProjectStudent[] = [];
+        allStudents.forEach(s => {
+            if (s.projectId && s.projectId !== projectId) {
+                const oldPairKey = makeProjectStudentPairKey(s.projectId, s.id);
+                if (!linksByPair.has(oldPairKey) && !removedKeys.has(oldPairKey)) {
+                    const snap: ProjectStudent = {
+                        id: generateId(),
+                        projectId: s.projectId,
+                        studentId: s.id,
+                        programId: s.programId || null,
+                        createdAt: nowIso
+                    };
+                    linksByPair.set(oldPairKey, snap);
+                    historicalSnapshotsToUpsert.push(snap);
+                } else if (linksByPair.has(oldPairKey)) {
+                    const existingOld = linksByPair.get(oldPairKey)!;
+                    if (existingOld.id.startsWith('legacy_')) {
+                        const upgraded: ProjectStudent = {
+                            ...existingOld,
+                            id: generateId(),
+                            createdAt: existingOld.createdAt || nowIso
+                        };
+                        linksByPair.set(oldPairKey, upgraded);
+                        historicalSnapshotsToUpsert.push(upgraded);
+                    }
+                }
+            }
+        });
+
+        // Determine students removed specifically from THIS projectId
+        const unlinkedStudentIds: string[] = [];
+        Array.from(linksByPair.values()).forEach(link => {
+            if (link.projectId === projectId && !targetByStudentId.has(link.studentId)) {
+                const pairKey = makeProjectStudentPairKey(projectId, link.studentId);
+                linksByPair.delete(pairKey);
+                removedKeys.add(pairKey);
+                unlinkedStudentIds.push(link.studentId);
+            }
+        });
+
+        // Track whether each target student was already linked to this project and if their program changed
+        const linkMetaByStudent = new Map<string, { wasAlreadyLinked: boolean; programChanged: boolean }>();
+
+        // Upsert current entries for THIS projectId
+        const currentProjectRowsToUpsert: ProjectStudent[] = [];
+        targetByStudentId.forEach((programId, studentId) => {
+            const pairKey = makeProjectStudentPairKey(projectId, studentId);
+            removedKeys.delete(pairKey);
+            const existing = linksByPair.get(pairKey);
+            const studentObj = allStudents.find(st => st.id === studentId);
+            const resolvedProgramId = programId || existing?.programId || studentObj?.programId || null;
+            linkMetaByStudent.set(studentId, {
+                wasAlreadyLinked: !!existing,
+                programChanged: !!existing && (existing.programId || null) !== resolvedProgramId
+            });
+            const row: ProjectStudent = {
+                id: existing && !existing.id.startsWith('legacy_') ? existing.id : generateId(),
+                projectId,
+                studentId,
+                programId: resolvedProgramId,
+                createdAt: existing?.createdAt || nowIso
+            };
+            linksByPair.set(pairKey, row);
+            currentProjectRowsToUpsert.push(row);
+        });
+
+        // Persist locally immediately
+        saveLocalProjectStudents(Array.from(linksByPair.values()));
+        saveRemovedProjectStudentKeys(removedKeys);
+
+        // Try persisting many-to-many rows in Supabase project_students table
+        let cloudSynced = false;
+        if (supabase) {
+            try {
+                // 1. Preserve historical snapshots first
+                if (historicalSnapshotsToUpsert.length > 0) {
+                    const snapPayload = historicalSnapshotsToUpsert.map(r => ({
+                        id: r.id,
+                        project_id: r.projectId,
+                        student_id: r.studentId,
+                        program_id: r.programId ?? null,
+                        created_at: r.createdAt || nowIso
+                    }));
+                    const { error: snapErr } = await supabase.from('project_students').upsert(snapPayload);
+                    if (snapErr) throw snapErr;
+                }
+
+                // 2. Delete only links removed from THIS project
+                if (unlinkedStudentIds.length > 0) {
+                    const { error: delErr } = await supabase
+                        .from('project_students')
+                        .delete()
+                        .eq('project_id', projectId)
+                        .in('student_id', unlinkedStudentIds);
+                    if (delErr) throw delErr;
+                }
+
+                // 3. Upsert links for THIS project
+                if (currentProjectRowsToUpsert.length > 0) {
+                    const curPayload = currentProjectRowsToUpsert.map(r => ({
+                        id: r.id,
+                        project_id: r.projectId,
+                        student_id: r.studentId,
+                        program_id: r.programId ?? null,
+                        created_at: r.createdAt || nowIso
+                    }));
+                    const { error: upErr } = await supabase.from('project_students').upsert(curPayload);
+                    if (upErr) throw upErr;
+                }
+
+                cloudSynced = true;
+            } catch (err) {
+                console.warn("No se pudo sincronizar project_students en Supabase; se preserva historial en students.project_id y respaldo local:", err);
+                cloudSynced = false;
+            }
+        }
+
+        // Update legacy students table WITHOUT ever overwriting historical project_id if cloud project_students isn't available
+        // and without reverting a student's current program/project when re-saving an older historical project
+        const remainingLinksByStudent = new Map<string, ProjectStudent[]>();
+        Array.from(linksByPair.values()).forEach(link => {
+            const list = remainingLinksByStudent.get(link.studentId) || [];
+            list.push(link);
+            remainingLinksByStudent.set(link.studentId, list);
+        });
+
+        for (const s of allStudents) {
+            const isLinkedNow = targetByStudentId.has(s.id);
+            const wasUnlinkedFromThis = unlinkedStudentIds.includes(s.id);
+
+            if (isLinkedNow) {
+                const meta = linkMetaByStudent.get(s.id);
+                const submittedProgramId = targetByStudentId.get(s.id) || null;
+                const hasPreviousDifferentProject = !!s.projectId && s.projectId !== projectId;
+
+                // Only point students.project_id to this project when newly linking (and safe to do so) or when empty
+                const shouldSetProjectId = !s.projectId || (!meta?.wasAlreadyLinked && (!hasPreviousDifferentProject || cloudSynced));
+                const nextProjectId = shouldSetProjectId ? projectId : s.projectId;
+
+                // Only update students.program_id when newly linking to a project, or when editing the student's current project and program was explicitly changed
+                const shouldUpdateProgram = !!submittedProgramId && submittedProgramId !== s.programId && (
+                    !meta?.wasAlreadyLinked ||
+                    (meta.programChanged && (!hasPreviousDifferentProject || s.projectId === projectId))
+                );
+                const nextProgramId = shouldUpdateProgram ? submittedProgramId! : s.programId;
+
+                if (nextProjectId !== s.projectId || nextProgramId !== s.programId) {
+                    await this.updateStudent({
+                        ...s,
+                        projectId: nextProjectId,
+                        programId: nextProgramId
+                    });
+                }
+            } else if (wasUnlinkedFromThis && s.projectId === projectId) {
+                // Restore previous historical project if the student still has one, instead of blanking to null
+                const otherLinks = (remainingLinksByStudent.get(s.id) || []).filter(l => l.projectId !== projectId);
+                const fallbackProjectId = otherLinks.length > 0 ? otherLinks[otherLinks.length - 1].projectId : null;
+                await this.updateStudent({ ...s, projectId: fallbackProjectId });
+            }
+        }
+
+        return { cloudSynced };
+    },
+
     getStatuses: async function() { return await fetchCatalog('statuses'); },
     getFormats: async function() { return await fetchCatalog('formats'); },
     getTeacherRoles: async function() { return await fetchCatalog('teacher_roles'); },
@@ -927,7 +1242,14 @@ export const db = {
     
     deleteFaculty: async function(id: string) { if (supabase) await supabase.from('faculties').delete().eq('id', id); },
     deleteProgram: async function(id: string) { if (supabase) await supabase.from('programs').delete().eq('id', id); },
-    deleteStudent: async function(id: string) { if (supabase) { await supabase.from('users').delete().eq('student_id', id); await supabase.from('students').delete().eq('id', id); } },
+    deleteStudent: async function(id: string) {
+        if (supabase) {
+            try { await supabase.from('project_students').delete().eq('student_id', id); } catch {}
+            await supabase.from('users').delete().eq('student_id', id);
+            await supabase.from('students').delete().eq('id', id);
+        }
+        saveLocalProjectStudents(getLocalProjectStudents().filter(ps => ps.studentId !== id));
+    },
     deleteStatus: async function(id: string) { if (supabase) await supabase.from('statuses').delete().eq('id', id); },
     deleteFormat: async function(id: string) { if (supabase) await supabase.from('formats').delete().eq('id', id); },
     deleteTeacherRole: async function(id: string) { if (supabase) await supabase.from('teacher_roles').delete().eq('id', id); },

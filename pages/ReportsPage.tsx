@@ -2,7 +2,7 @@
 import { useEffect, useState, useCallback, useRef, useMemo } from 'react';
 import React from 'react';
 import { db } from '../services/database';
-import { Project, Student, Teacher, Status, Format, Program, ProjectFormatHistory } from '../types';
+import { Project, Student, Teacher, Status, Format, Program, ProjectFormatHistory, ProjectStudent } from '../types';
 import { arrayToCsv } from '../utils/csv';
 
 // Informa a TypeScript sobre la variable global Chart de la CDN
@@ -311,6 +311,7 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ isPublicView = false }
     const [allStudents, setAllStudents] = useState<Student[]>([]);
     const [allProjects, setAllProjects] = useState<Project[]>([]);
     const [allProjectTeachers, setAllProjectTeachers] = useState<any[]>([]);
+    const [allProjectStudents, setAllProjectStudents] = useState<ProjectStudent[]>([]);
     const [allRoles, setAllRoles] = useState<any[]>([]);
 
     const [detailModal, setDetailModal] = useState<{
@@ -343,6 +344,8 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ isPublicView = false }
             db.getAllProjectFormatHistories()
         ]);
 
+        const projectStudents = await db.getProjectStudents(students);
+
         setAllProjects(projects);
         setAllStudents(students);
         setAllTeachers(teachers);
@@ -350,7 +353,23 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ isPublicView = false }
         setAllStatuses(statuses);
         setAllFormats(formats);
         setAllProjectTeachers(projectTeachers);
+        setAllProjectStudents(projectStudents);
         setAllRoles(roles);
+
+        const studentsById = new Map<string, Student>();
+        students.forEach(s => studentsById.set(s.id, s));
+
+        const linksByProject = new Map<string, ProjectStudent[]>();
+        const linksByStudent = new Map<string, ProjectStudent[]>();
+        projectStudents.forEach(ps => {
+            const pList = linksByProject.get(ps.projectId) || [];
+            pList.push(ps);
+            linksByProject.set(ps.projectId, pList);
+
+            const sList = linksByStudent.get(ps.studentId) || [];
+            sList.push(ps);
+            linksByStudent.set(ps.studentId, sList);
+        });
 
         let filteredProjects = projects;
 
@@ -391,10 +410,16 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ isPublicView = false }
             filteredProjects = filteredProjects.filter(p => projectIdsForTeacher.includes(p.id));
         }
         if (currentFilters.programId) {
-            const studentProjectIds = students
-                .filter(s => s.programId === currentFilters.programId && s.projectId)
-                .map(s => s.projectId);
-            filteredProjects = filteredProjects.filter(p => p.programId === currentFilters.programId || studentProjectIds.includes(p.id));
+            const studentProjectIds = new Set(
+                projectStudents
+                    .filter(ps => {
+                        const st = studentsById.get(ps.studentId);
+                        const effectiveProgId = ps.programId || st?.programId;
+                        return effectiveProgId === currentFilters.programId;
+                    })
+                    .map(ps => ps.projectId)
+            );
+            filteredProjects = filteredProjects.filter(p => p.programId === currentFilters.programId || studentProjectIds.has(p.id));
         }
 
         const filteredProjectIds = new Set(filteredProjects.map(p => p.id));
@@ -408,9 +433,19 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ isPublicView = false }
         });
 
         const projectStatusData: ProjectStatusReport[] = filteredProjects.map(p => {
-            const assignedStudents = students.filter(s => s.projectId === p.id);
-            const studentNames = assignedStudents.map(s => s.name).join(', ');
-            const studentPrograms = [...new Set(assignedStudents.map(s => programs.find(prog => prog.id === (s.programId || p.programId))?.name || 'N/A'))].join(', ');
+            const projectLinks = linksByProject.get(p.id) || [];
+            const assignedStudentEntries = projectLinks
+                .map(link => ({
+                    link,
+                    student: studentsById.get(link.studentId)
+                }))
+                .filter((entry): entry is { link: ProjectStudent; student: Student } => !!entry.student);
+
+            const studentNames = assignedStudentEntries.map(e => e.student.name).join(', ');
+            const studentPrograms = [...new Set(assignedStudentEntries.map(e => {
+                const progId = e.link.programId || e.student.programId || p.programId;
+                return programs.find(prog => prog.id === progId)?.name || 'N/A';
+            }))].join(', ');
             
             const assignedTeachers = projectTeachers
                 .filter(pt => pt.projectId === p.id)
@@ -518,7 +553,9 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ isPublicView = false }
         const programSummaryData: ProgramSummaryReport[] = programs.map(p => {
             const projectsInProgram = filteredProjects.filter(proj => proj.programId === p.id);
             const studentsInProgram = students.filter(s => s.programId === p.id);
-            const linkedStudents = studentsInProgram.filter(s => s.projectId && filteredProjectIds.has(s.projectId));
+            const linkedStudents = studentsInProgram.filter(s =>
+                (linksByStudent.get(s.id) || []).some(link => filteredProjectIds.has(link.projectId))
+            );
             return {
                 'id': p.id,
                 'Programa': p.name,
@@ -529,7 +566,10 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ isPublicView = false }
         }).filter(p => p['Total Proyectos'] > 0 || p['Estudiantes Vinculados'] > 0).sort((a, b) => b['Total Proyectos'] - a['Total Proyectos']);
         setProgramSummary(programSummaryData);
         
-        const unassignedStudentsList = students.filter(s => !s.projectId && (!currentFilters.programId || s.programId === currentFilters.programId));
+        const unassignedStudentsList = students.filter(s =>
+            (linksByStudent.get(s.id) || []).length === 0 &&
+            (!currentFilters.programId || s.programId === currentFilters.programId)
+        );
         setUnassignedStudents(unassignedStudentsList.map(s => ({ 
                 'id': s.id,
                 'Nombre del Estudiante': s.name, 
@@ -845,7 +885,13 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ isPublicView = false }
         if (type === 'project') {
             const project = allProjects.find(p => p.id === id);
             if (!project) return <p>Proyecto no encontrado.</p>;
-            const projectStudents = allStudents.filter(s => s.projectId === id);
+            const projectStudentLinks = allProjectStudents.filter(ps => ps.projectId === id);
+            const projectStudents = projectStudentLinks
+                .map(link => {
+                    const st = allStudents.find(s => s.id === link.studentId);
+                    return st ? { student: st, programId: link.programId || st.programId } : null;
+                })
+                .filter((item): item is { student: Student; programId: string } => !!item);
             const projectTeachers = allProjectTeachers.filter(rel => rel.projectId === id);
             const status = allStatuses.find(s => s.id === project.statusId)?.name || 'N/A';
             const format = allFormats.find(f => f.id === project.formatId)?.name || 'N/A';
@@ -879,10 +925,10 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ isPublicView = false }
                     <div>
                         <h4 className="text-[10px] font-black text-uninunez-ash uppercase tracking-widest mb-3 ml-1">Estudiantes Vinculados</h4>
                         <div className="space-y-2">
-                            {projectStudents.map(s => (
+                            {projectStudents.map(({ student: s, programId: progId }) => (
                                 <div key={s.id} className="flex justify-between items-center bg-white p-3 rounded-xl border border-gray-100 shadow-sm">
                                     <span className="text-sm font-bold text-uninunez-onix">{s.name}</span>
-                                    <span className="text-[10px] font-black text-uninunez-teal uppercase">{allPrograms.find(p => p.id === s.programId)?.name}</span>
+                                    <span className="text-[10px] font-black text-uninunez-teal uppercase">{allPrograms.find(p => p.id === progId)?.name}</span>
                                 </div>
                             ))}
                         </div>
@@ -1065,12 +1111,21 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ isPublicView = false }
                     <div>
                         <h4 className="text-[10px] font-black text-uninunez-ash uppercase tracking-widest mb-3 ml-1">Estudiantes del Programa ({studentsInProgram.length})</h4>
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                            {studentsInProgram.map(s => (
-                                <div key={s.id} className="bg-gray-50 p-3 rounded-xl border border-gray-100">
-                                    <p className="text-xs font-bold text-uninunez-onix">{s.name}</p>
-                                    <p className="text-[9px] font-medium text-uninunez-ash">{s.projectId ? 'VINCULADO' : 'SIN PROYECTO'}</p>
-                                </div>
-                            ))}
+                            {studentsInProgram.map(s => {
+                                const studentLinkCount = allProjectStudents.filter(ps => ps.studentId === s.id).length;
+                                return (
+                                    <div key={s.id} className="bg-gray-50 p-3 rounded-xl border border-gray-100">
+                                        <p className="text-xs font-bold text-uninunez-onix">{s.name}</p>
+                                        <p className="text-[9px] font-medium text-uninunez-ash">
+                                            {studentLinkCount > 1
+                                                ? `VINCULADO (${studentLinkCount} PROYECTOS)`
+                                                : studentLinkCount === 1
+                                                    ? 'VINCULADO'
+                                                    : 'SIN PROYECTO'}
+                                        </p>
+                                    </div>
+                                );
+                            })}
                         </div>
                     </div>
                 </div>
@@ -1079,27 +1134,45 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({ isPublicView = false }
 
         if (type === 'student') {
             const student = allStudents.find(s => s.id === id);
-            const project = allProjects.find(p => p.id === student?.projectId);
+            const studentLinks = allProjectStudents.filter(ps => ps.studentId === id);
+            const studentProjects = studentLinks
+                .map(link => {
+                    const proj = allProjects.find(p => p.id === link.projectId);
+                    return proj ? { project: proj, programId: link.programId || student?.programId || proj.programId } : null;
+                })
+                .filter((item): item is { project: Project; programId: string } => !!item)
+                .sort((a, b) => getDateSortMs(b.project.presentationDate) - getDateSortMs(a.project.presentationDate));
+
             return (
                 <div className="space-y-4">
                     <div className="bg-gray-50 p-4 rounded-2xl">
-                        <p className="text-[10px] font-black text-uninunez-ash uppercase tracking-widest mb-1">Programa</p>
-                        <p className="text-sm font-bold text-uninunez-onix">{allPrograms.find(p => p.id === student?.programId)?.name}</p>
+                        <p className="text-[10px] font-black text-uninunez-ash uppercase tracking-widest mb-1">Programa Actual</p>
+                        <p className="text-sm font-bold text-uninunez-onix">{allPrograms.find(p => p.id === student?.programId)?.name || 'N/A'}</p>
                     </div>
-                    {project ? (
-                        <div className="bg-uninunez-teal/5 p-5 rounded-2xl border border-uninunez-teal/10">
-                            <p className="text-[10px] font-black text-uninunez-teal uppercase mb-2">Proyecto Vinculado</p>
-                            {project.filesUrl && project.filesUrl !== 'Sin enlace' ? (
-                                <a href={project.filesUrl} target="_blank" rel="noopener noreferrer" className="block text-sm font-bold text-uninunez-onix hover:text-uninunez-teal hover:underline mb-2">
-                                    {project.title}
-                                </a>
-                            ) : (
-                                <p className="text-sm font-bold text-uninunez-onix mb-2">{project.title}</p>
-                            )}
-                            <div className="flex justify-between items-center">
-                                <span className="text-[10px] font-black text-uninunez-ash uppercase">Estado: {allStatuses.find(s => s.id === project.statusId)?.name}</span>
-                                <span className="text-[10px] font-black text-uninunez-orange uppercase">Nota: {project.finalGrade?.toFixed(2) || '0.00'}</span>
-                            </div>
+                    {studentProjects.length > 0 ? (
+                        <div className="space-y-3">
+                            <p className="text-[10px] font-black text-uninunez-teal uppercase ml-1">
+                                {studentProjects.length === 1 ? 'Proyecto Vinculado' : `Proyectos Vinculados (${studentProjects.length})`}
+                            </p>
+                            {studentProjects.map(({ project, programId }) => (
+                                <div key={project.id} className="bg-uninunez-teal/5 p-5 rounded-2xl border border-uninunez-teal/10 space-y-2">
+                                    {project.filesUrl && project.filesUrl !== 'Sin enlace' ? (
+                                        <a href={project.filesUrl} target="_blank" rel="noopener noreferrer" className="block text-sm font-bold text-uninunez-onix hover:text-uninunez-teal hover:underline">
+                                            {project.title}
+                                        </a>
+                                    ) : (
+                                        <p className="text-sm font-bold text-uninunez-onix">{project.title}</p>
+                                    )}
+                                    <div className="flex flex-wrap justify-between items-center gap-2 text-[10px] font-black uppercase">
+                                        <span className="text-uninunez-teal">{allPrograms.find(p => p.id === programId)?.name || 'N/A'}</span>
+                                        <span className="text-uninunez-ash">Radicación: {project.presentationDate || 'Sin fecha'}</span>
+                                    </div>
+                                    <div className="flex justify-between items-center pt-1 border-t border-uninunez-teal/10">
+                                        <span className="text-[10px] font-black text-uninunez-ash uppercase">Estado: {allStatuses.find(s => s.id === project.statusId)?.name}</span>
+                                        <span className="text-[10px] font-black text-uninunez-orange uppercase">Nota: {project.finalGrade?.toFixed(2) || '0.00'}</span>
+                                    </div>
+                                </div>
+                            ))}
                         </div>
                     ) : (
                         <p className="text-center py-10 italic text-gray-400 bg-gray-50 rounded-2xl">Este estudiante no tiene un proyecto vinculado actualmente.</p>

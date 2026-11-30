@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { db } from '../services/database';
-import { Student, Program, Project } from '../types';
+import { Student, Program, Project, ProjectStudent } from '../types';
 import { Modal } from '../components/Modal';
 import { ConfirmationDialog } from '../components/ConfirmationDialog';
 import { PlusIcon, EditIcon, TrashIcon } from '../components/Icons';
@@ -12,6 +12,7 @@ export const StudentsPage: React.FC = () => {
     const [students, setStudents] = useState<Student[]>([]);
     const [programs, setPrograms] = useState<Program[]>([]);
     const [projects, setProjects] = useState<Project[]>([]);
+    const [projectStudents, setProjectStudents] = useState<ProjectStudent[]>([]);
     const [isLoading, setIsLoading] = useState(true);
     const [isModalOpen, setIsModalOpen] = useState(false);
     const [editingStudent, setEditingStudent] = useState<Student | null>(null);
@@ -30,13 +31,25 @@ export const StudentsPage: React.FC = () => {
             db.getPrograms(),
             db.getProjects()
         ]);
+        const ps = await db.getProjectStudents(s);
         setStudents(s);
         setPrograms(p);
         setProjects(proj);
+        setProjectStudents(ps);
         setIsLoading(false);
     }, []);
 
     useEffect(() => { loadData(); }, [loadData]);
+
+    const projectIdsByStudent = useMemo(() => {
+        const map = new Map<string, string[]>();
+        projectStudents.forEach(ps => {
+            const list = map.get(ps.studentId) || [];
+            if (!list.includes(ps.projectId)) list.push(ps.projectId);
+            map.set(ps.studentId, list);
+        });
+        return map;
+    }, [projectStudents]);
 
     const filteredStudents = useMemo(() => {
         return students.filter(s => {
@@ -45,25 +58,30 @@ export const StudentsPage: React.FC = () => {
                                  s.name.toLowerCase().includes(searchTerm.toLowerCase()) || 
                                  s.cedula.includes(searchTerm);
             
-            // Filtro por fecha basado en el proyecto asignado
+            // Filtro por fecha basado en cualquiera de los proyectos asignados al estudiante
             let matchesDate = true;
             if (filterStartDate || filterEndDate) {
-                const studentProject = projects.find(p => p.id === s.projectId);
-                if (!studentProject) {
+                const linkedIds = projectIdsByStudent.get(s.id) || [];
+                const studentProjects = projects.filter(p => linkedIds.includes(p.id));
+                if (studentProjects.length === 0) {
                     matchesDate = false;
                 } else {
-                    if (filterStartDate) {
-                        matchesDate = matchesDate && new Date(studentProject.presentationDate) >= new Date(filterStartDate);
-                    }
-                    if (filterEndDate) {
-                        matchesDate = matchesDate && new Date(studentProject.presentationDate) <= new Date(filterEndDate);
-                    }
+                    matchesDate = studentProjects.some(studentProject => {
+                        let ok = true;
+                        if (filterStartDate) {
+                            ok = ok && new Date(studentProject.presentationDate) >= new Date(filterStartDate);
+                        }
+                        if (filterEndDate) {
+                            ok = ok && new Date(studentProject.presentationDate) <= new Date(filterEndDate);
+                        }
+                        return ok;
+                    });
                 }
             }
 
             return matchesProgram && matchesSearch && matchesDate;
         });
-    }, [students, projects, filterProgram, searchTerm, filterStartDate, filterEndDate]);
+    }, [students, projects, projectIdsByStudent, filterProgram, searchTerm, filterStartDate, filterEndDate]);
 
     const handleSave = async (studentData: any) => {
         if (editingStudent) {
@@ -179,7 +197,16 @@ export const StudentsPage: React.FC = () => {
                             <tbody className="divide-y divide-gray-50">
                                 {filteredStudents.length > 0 ? filteredStudents.map(s => (
                                     <tr key={s.id} className="hover:bg-gray-50 transition-colors">
-                                        <td className="px-8 py-5 text-sm font-bold text-uninunez-onix">{s.name}</td>
+                                        <td className="px-8 py-5 text-sm font-bold text-uninunez-onix">
+                                            <div className="flex flex-wrap items-center gap-2">
+                                                <span>{s.name}</span>
+                                                {(projectIdsByStudent.get(s.id)?.length || 0) > 1 && (
+                                                    <span className="text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-md bg-uninunez-orange/10 text-uninunez-orange">
+                                                        {projectIdsByStudent.get(s.id)?.length} proyectos
+                                                    </span>
+                                                )}
+                                            </div>
+                                        </td>
                                         <td className="px-8 py-5 text-sm text-uninunez-ash">{s.cedula}</td>
                                         <td className="px-8 py-5 text-[10px] font-black text-uninunez-teal uppercase">{getProgramName(s.programId)}</td>
                                         <td className="px-8 py-5 text-right">

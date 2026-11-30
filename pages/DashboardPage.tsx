@@ -1,7 +1,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { db } from '../services/database';
-import { Project, Status, Format } from '../types';
+import { Project, Status, Format, ProjectStudent } from '../types';
 import { ProjectIcon, StudentIcon, TeacherIcon } from '../components/Icons';
 import { useAuth } from '../contexts/AuthContext';
 import { getTeacherGradingAccessForProject } from '../utils/roles';
@@ -43,6 +43,7 @@ export const DashboardPage: React.FC = () => {
     const [formats, setFormats] = useState<Format[]>([]);
     const [roles, setRoles] = useState<any[]>([]);
     const [students, setStudents] = useState<any[]>([]);
+    const [projectStudents, setProjectStudents] = useState<ProjectStudent[]>([]);
     const [expandedProjectId, setExpandedProjectId] = useState<string | null>(null);
     const [evalForm, setEvalForm] = useState<Record<string, {
         writtenGrade1: string;
@@ -89,17 +90,21 @@ export const DashboardPage: React.FC = () => {
             db.getTeacherRoles()
         ]);
 
+        const allProjectStudents = await db.getProjectStudents(allStudents);
+
         setStatuses(allStatuses);
         setFormats(allFormats);
         setRoles(allRoles);
         setStudents(allStudents);
+        setProjectStudents(allProjectStudents);
         setMyProjectTeachers(projectTeachers);
 
+        const linkedStudentIds = new Set(allProjectStudents.map(ps => ps.studentId));
         setStats({
             projects: projects.length,
             students: allStudents.length,
             teachers: teachers.length,
-            unassignedStudents: allStudents.filter(s => !s.projectId).length
+            unassignedStudents: allStudents.filter(s => !linkedStudentIds.has(s.id)).length
         });
         
         setRecentProjects(
@@ -343,7 +348,10 @@ export const DashboardPage: React.FC = () => {
                     <div className="p-4 md:p-6 divide-y divide-gray-100">
                         {evaluations.map(project => {
                             const isExpanded = expandedProjectId === project.id;
-                            const studentsOfProject = students.filter(s => s.projectId === project.id);
+                            const linkedStudentIds = new Set(
+                                projectStudents.filter(ps => ps.projectId === project.id).map(ps => ps.studentId)
+                            );
+                            const studentsOfProject = students.filter(s => linkedStudentIds.has(s.id));
                             const tutorId = user?.teacherId || '';
                             const gradingAccess = getTeacherGradingAccessForProject(project.id, myProjectTeachers, roles, tutorId);
                             const roleName = gradingAccess.roleLabel || 'Asignado';

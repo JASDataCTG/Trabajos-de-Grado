@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { db } from '../services/database';
-import { Project, Student, Teacher, TeacherRole, Status, Format, ProjectTeacher, Program, ProjectFormatHistory } from '../types';
+import { Project, Student, Teacher, TeacherRole, Status, Format, ProjectTeacher, ProjectStudent, Program, ProjectFormatHistory } from '../types';
 import { Modal } from '../components/Modal';
 import { ConfirmationDialog } from '../components/ConfirmationDialog';
 import { PlusIcon, EditIcon, TrashIcon, SearchIcon } from '../components/Icons';
@@ -24,7 +24,8 @@ const ProjectForm: React.FC<{
     gradeInfo: { canGrade: boolean, reviewerRole: string | null };
     existingProjects: Project[];
     allProjectTeachers: ProjectTeacher[];
-}> = ({ project, onSave, onClose, statuses, formats, programs, teachers, allStudents, roles, initialAssignments, initialStudentIds, canEditDetails, gradeInfo, existingProjects, allProjectTeachers }) => {
+    allProjectStudents: ProjectStudent[];
+}> = ({ project, onSave, onClose, statuses, formats, programs, teachers, allStudents, roles, initialAssignments, initialStudentIds, canEditDetails, gradeInfo, existingProjects, allProjectTeachers, allProjectStudents }) => {
     const { user, isAdmin } = useAuth();
     const [formData, setFormData] = useState<Partial<Project>>({});
     const [assignments, setAssignments] = useState<Array<{teacherId: string, roleId: string, tempId: number}>>([]);
@@ -193,9 +194,13 @@ const ProjectForm: React.FC<{
 
         let inferredProgramId = project?.programId;
         if (!inferredProgramId && initialStudentIds.length > 0) {
+             const firstLink = project?.id
+                ? allProjectStudents.find(ps => ps.projectId === project.id && ps.studentId === initialStudentIds[0])
+                : undefined;
              const student = allStudents.find(s => s.id === initialStudentIds[0]);
-             if (student && student.programId) {
-                 inferredProgramId = student.programId;
+             const candidateProg = firstLink?.programId || student?.programId;
+             if (candidateProg) {
+                 inferredProgramId = candidateProg;
              }
         }
 
@@ -214,16 +219,20 @@ const ProjectForm: React.FC<{
         setAssignedStudentIds(initialStudentIds);
         const initProgMap: Record<string, string> = {};
         initialStudentIds.forEach(sid => {
+            const link = project?.id
+                ? allProjectStudents.find(ps => ps.projectId === project.id && ps.studentId === sid)
+                : undefined;
             const st = allStudents.find(s => s.id === sid);
-            if (st?.programId) {
-                initProgMap[sid] = st.programId;
+            const resolvedProg = link?.programId || st?.programId;
+            if (resolvedProg) {
+                initProgMap[sid] = resolvedProg;
             }
         });
         setStudentPrograms(initProgMap);
         setNewAssignment({ teacherId: '', roleId: '' });
         setSelectedStudent(null);
         setSelectedStudentProgramId('');
-    }, [project, initialAssignments, initialStudentIds, statuses, formats, programs, allStudents]);
+    }, [project, initialAssignments, initialStudentIds, statuses, formats, programs, allStudents, allProjectStudents]);
 
     const calculateFinalAverage = (data: Partial<Project>) => {
         const g1w = data.writtenGradeReviewer1;
@@ -282,7 +291,7 @@ const ProjectForm: React.FC<{
         }
     };
 
-    const handleAddStudent = async () => {
+    const handleAddStudent = () => {
         if (selectedStudent && !assignedStudentIds.includes(selectedStudent.id)) {
             const finalProgId = selectedStudentProgramId || selectedStudent.programId || formData.programId || '';
             setStudentPrograms(prev => ({ ...prev, [selectedStudent.id]: finalProgId }));
@@ -293,15 +302,6 @@ const ProjectForm: React.FC<{
                 setFormData(prev => ({ ...prev, programId: finalProgId }));
             }
 
-            // Actualizar inmediatamente en base de datos si se seleccionó o cambió
-            if (finalProgId && finalProgId !== selectedStudent.programId) {
-                try {
-                    await db.updateStudent({ ...selectedStudent, programId: finalProgId });
-                } catch (e) {
-                    console.warn("No se pudo pre-actualizar el programa del estudiante:", e);
-                }
-            }
-
             setSelectedStudent(null);
             setSelectedStudentProgramId('');
             setStudentSearch('');
@@ -309,17 +309,18 @@ const ProjectForm: React.FC<{
         }
     };
 
-    const handleUpdateStudentProgram = async (studentId: string, newProgramId: string) => {
+    const handleUpdateStudentProgram = (studentId: string, newProgramId: string) => {
         setStudentPrograms(prev => ({ ...prev, [studentId]: newProgramId }));
-        const student = allStudents.find(s => s.id === studentId);
-        if (student) {
-            try {
-                await db.updateStudent({ ...student, programId: newProgramId });
-            } catch (e) {
-                console.warn("No se pudo actualizar el programa del estudiante:", e);
-            }
-        }
     };
+
+    const getPriorProjectsForStudent = useCallback((studentId: string) => {
+        const linkedProjectIds = new Set(
+            allProjectStudents
+                .filter(ps => ps.studentId === studentId && ps.projectId !== project?.id)
+                .map(ps => ps.projectId)
+        );
+        return existingProjects.filter(p => linkedProjectIds.has(p.id));
+    }, [allProjectStudents, existingProjects, project?.id]);
 
     const removeStudent = (id: string) => {
         setAssignedStudentIds(prev => prev.filter(sid => sid !== id));
@@ -426,15 +427,18 @@ const ProjectForm: React.FC<{
                                                     formatId: matchingP.formatId || prev.formatId || ''
                                                 }));
 
-                                                const relatedStudentIds = allStudents
-                                                    .filter(s => s.projectId === matchingP.id)
-                                                    .map(s => s.id);
+                                                const relatedLinks = allProjectStudents.filter(ps => ps.projectId === matchingP.id);
+                                                const relatedStudentIds = relatedLinks.length > 0
+                                                    ? Array.from(new Set(relatedLinks.map(ps => ps.studentId)))
+                                                    : allStudents.filter(s => s.projectId === matchingP.id).map(s => s.id);
                                                 if (relatedStudentIds.length > 0) {
                                                     setAssignedStudentIds(relatedStudentIds);
                                                     const relatedProgs: Record<string, string> = {};
                                                     relatedStudentIds.forEach(sid => {
+                                                        const link = relatedLinks.find(ps => ps.studentId === sid);
                                                         const sObj = allStudents.find(s => s.id === sid);
-                                                        if (sObj?.programId) relatedProgs[sid] = sObj.programId;
+                                                        const resolvedProg = link?.programId || sObj?.programId;
+                                                        if (resolvedProg) relatedProgs[sid] = resolvedProg;
                                                     });
                                                     setStudentPrograms(prev => ({ ...prev, ...relatedProgs }));
                                                 }
@@ -822,6 +826,7 @@ const ProjectForm: React.FC<{
                                     <ul className="absolute z-50 w-full mt-1 bg-white border border-gray-100 rounded-xl shadow-2xl max-h-48 overflow-y-auto">
                                         {filteredStudentsList.map(s => {
                                             const sProg = programs.find(p => p.id === s.programId)?.name || 'Sin programa';
+                                            const priorCount = getPriorProjectsForStudent(s.id).length;
                                             return (
                                                 <li 
                                                     key={s.id} 
@@ -831,13 +836,20 @@ const ProjectForm: React.FC<{
                                                         setShowStudentResults(false); 
                                                         setSelectedStudentProgramId(s.programId || formData.programId || programs[0]?.id || '');
                                                     }}
-                                                    className="px-4 py-2.5 hover:bg-uninunez-orange/5 cursor-pointer border-b border-gray-50 last:border-0 flex justify-between items-center"
+                                                    className="px-4 py-2.5 hover:bg-uninunez-orange/5 cursor-pointer border-b border-gray-50 last:border-0 flex justify-between items-center gap-2"
                                                 >
                                                     <div>
                                                         <div className="text-[11px] font-black text-uninunez-onix">{s.name}</div>
-                                                        <div className="text-[9px] text-uninunez-ash">CC: {s.cedula}</div>
+                                                        <div className="text-[9px] text-uninunez-ash flex items-center gap-2">
+                                                            <span>CC: {s.cedula}</span>
+                                                            {priorCount > 0 && (
+                                                                <span className="text-uninunez-orange font-bold">
+                                                                    • {priorCount} {priorCount === 1 ? 'proyecto previo' : 'proyectos previos'}
+                                                                </span>
+                                                            )}
+                                                        </div>
                                                     </div>
-                                                    <span className="text-[9px] font-bold text-uninunez-teal bg-uninunez-teal/10 px-2 py-0.5 rounded-md">
+                                                    <span className="text-[9px] font-bold text-uninunez-teal bg-uninunez-teal/10 px-2 py-0.5 rounded-md shrink-0">
                                                         {sProg}
                                                     </span>
                                                 </li>
@@ -870,6 +882,16 @@ const ProjectForm: React.FC<{
                                         Cancelar selección
                                     </button>
                                 </div>
+                                {(() => {
+                                    const priorProjects = getPriorProjectsForStudent(selectedStudent.id);
+                                    if (priorProjects.length === 0) return null;
+                                    return (
+                                        <div className="bg-uninunez-teal/5 border border-uninunez-teal/20 rounded-xl px-3 py-2 text-[10px] text-uninunez-onix">
+                                            <span className="font-black text-uninunez-teal uppercase tracking-wider">Historial protegido:</span>{' '}
+                                            Este estudiante registra <span className="font-bold">{priorProjects.length}</span> {priorProjects.length === 1 ? 'proyecto previo' : 'proyectos previos'}. Al vincularlo aquí se conservarán intactos sus proyectos y programas anteriores.
+                                        </div>
+                                    );
+                                })()}
 
                                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
                                     <div className="sm:col-span-8">
@@ -998,6 +1020,7 @@ export const ProjectsPage: React.FC = () => {
     const [formats, setFormats] = useState<Format[]>([]);
     const [programs, setPrograms] = useState<Program[]>([]);
     const [projectTeachers, setProjectTeachers] = useState<ProjectTeacher[]>([]);
+    const [projectStudents, setProjectStudents] = useState<ProjectStudent[]>([]);
     const [isLoading, setIsLoading] = useState(true);
 
     const [isModalOpen, setIsModalOpen] = useState(false);
@@ -1053,6 +1076,7 @@ export const ProjectsPage: React.FC = () => {
                 db.getProjectTeachers(),
                 db.getPrograms()
             ]);
+            const ps = await db.getProjectStudents(s);
             
             const perms: any = {};
             for (const project of p) {
@@ -1097,6 +1121,7 @@ export const ProjectsPage: React.FC = () => {
             setFormats([...f]); 
             setPrograms([...pr]);
             setProjectTeachers([...pt]); 
+            setProjectStudents([...ps]);
             setUserPerms(perms);
         } catch (error) { 
             console.error("Error al cargar datos:", error); 
@@ -1175,15 +1200,13 @@ export const ProjectsPage: React.FC = () => {
                     await db.addProjectTeacher({ projectId: savedProject.id, teacherId: a.teacherId, roleId: a.roleId });
                 }
                 
-                const sts = await db.getStudents();
-                for (const s of sts) {
-                   if (s.projectId === savedProject.id && !studentIds.includes(s.id)) {
-                       await db.updateStudent({ ...s, projectId: null });
-                   } else if (studentIds.includes(s.id)) {
-                       const updatedProgId = studentProgramsMap[s.id] || s.programId;
-                       await db.updateStudent({ ...s, projectId: savedProject.id, programId: updatedProgId });
-                   }
-                }
+                await db.syncProjectStudents(
+                    savedProject.id,
+                    studentIds.map(sid => ({
+                        studentId: sid,
+                        programId: studentProgramsMap[sid] || null
+                    }))
+                );
             }
             
             await loadData(); 
@@ -1202,14 +1225,29 @@ export const ProjectsPage: React.FC = () => {
         } 
     };
 
+    const studentsById = useMemo(() => {
+        const map = new Map<string, Student>();
+        students.forEach(s => map.set(s.id, s));
+        return map;
+    }, [students]);
+
+    const getStudentsForProject = useCallback((projectId: string): Student[] => {
+        const linkedIds = projectStudents
+            .filter(ps => ps.projectId === projectId)
+            .map(ps => ps.studentId);
+        const uniqueIds = Array.from(new Set(linkedIds));
+        return uniqueIds
+            .map(id => studentsById.get(id))
+            .filter((s): s is Student => !!s);
+    }, [projectStudents, studentsById]);
+
     const filteredProjects = useMemo(() => {
         const term = searchTerm.trim().toLowerCase();
         const baseList = !term
             ? [...projects]
             : projects.filter(p => {
                 const titleMatch = p.title.toLowerCase().includes(term);
-                const authorsMatch = students
-                    .filter(s => s.projectId === p.id)
+                const authorsMatch = getStudentsForProject(p.id)
                     .some(s => s.name.toLowerCase().includes(term));
                 const teachersMatch = projectTeachers
                     .filter(pt => pt.projectId === p.id)
@@ -1246,7 +1284,7 @@ export const ProjectsPage: React.FC = () => {
 
             return a.title.localeCompare(b.title);
         });
-    }, [projects, searchTerm, students, teachers, projectTeachers, sortField, sortDirection]);
+    }, [projects, searchTerm, getStudentsForProject, teachers, projectTeachers, sortField, sortDirection]);
     
     return (
         <div className="space-y-6">
@@ -1356,7 +1394,7 @@ export const ProjectsPage: React.FC = () => {
                                         </td>
                                         <td className="px-8 py-6">
                                             <div className="flex flex-wrap gap-1">
-                                                {students.filter(s => s.projectId === p.id).map(s => (
+                                                {getStudentsForProject(p.id).map(s => (
                                                     <span key={s.id} className="inline-block px-2 py-0.5 bg-gray-100 text-[9px] font-black text-gray-600 rounded uppercase">{s.name}</span>
                                                 ))}
                                             </div>
@@ -1403,11 +1441,12 @@ export const ProjectsPage: React.FC = () => {
                         allStudents={students} 
                         roles={roles} 
                         initialAssignments={editingProject ? projectTeachers.filter(pt => pt.projectId === editingProject.id) : []} 
-                        initialStudentIds={editingProject ? students.filter(s => s.projectId === editingProject.id).map(s => s.id) : []}
+                        initialStudentIds={editingProject ? getStudentsForProject(editingProject.id).map(s => s.id) : []}
                         canEditDetails={editingProject ? (isAdmin || userPerms[editingProject.id]?.canEdit) : true} 
                         gradeInfo={editingProject ? userPerms[editingProject.id]?.grade : {canGrade: false, reviewerRole: null}} 
                         existingProjects={projects}
                         allProjectTeachers={projectTeachers}
+                        allProjectStudents={projectStudents}
                     />
                 )}
             </Modal>

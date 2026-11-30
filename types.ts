@@ -79,6 +79,14 @@ export interface ProjectTeacher {
     roleId: string;
 }
 
+export interface ProjectStudent {
+    id: string;
+    projectId: string;
+    studentId: string;
+    programId?: string | null;
+    createdAt?: string;
+}
+
 export interface Format {
   id: string;
   name: string;

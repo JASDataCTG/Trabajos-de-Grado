@@ -2,51 +2,74 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import { db } from '../services/database';
-import { Student, Project, Status, ProjectTeacher, Teacher, TeacherRole } from '../types';
+import { Student, Project, Status, Teacher, Program } from '../types';
 import { ProjectIcon } from '../components/Icons';
+
+interface StudentProjectItem {
+    project: Project;
+    status: Status | null;
+    programName: string;
+    directors: Teacher[];
+}
 
 export const StudentProjectViewPage: React.FC = () => {
     const { user, logout } = useAuth();
     const [student, setStudent] = useState<Student | null>(null);
-    const [project, setProject] = useState<Project | null>(null);
-    const [status, setStatus] = useState<Status | null>(null);
-    const [directors, setDirectors] = useState<Teacher[]>([]);
+    const [projectItems, setProjectItems] = useState<StudentProjectItem[]>([]);
 
     useEffect(() => {
-        // Fix: Created an async wrapper function within useEffect to handle asynchronous database calls and resolve Promise<any> errors
         const loadViewData = async () => {
-            if (user?.studentId) {
-                const studentData = await db.getStudentById(user.studentId);
-                setStudent(studentData || null);
+            if (!user?.studentId) return;
 
-                if (studentData?.projectId) {
-                    const projectData = await db.getProjectById(studentData.projectId);
-                    setProject(projectData || null);
+            const [studentData, allProjects, allStatuses, allProjectTeachers, allTeachers, allRoles, allPrograms] = await Promise.all([
+                db.getStudentById(user.studentId),
+                db.getProjects(),
+                db.getStatuses(),
+                db.getProjectTeachers(),
+                db.getTeachers(),
+                db.getTeacherRoles(),
+                db.getPrograms()
+            ]);
 
-                    if (projectData) {
-                        const allStatuses = await db.getStatuses();
-                        const statusData = allStatuses.find(s => s.id === projectData.statusId);
-                        setStatus(statusData || null);
+            setStudent(studentData || null);
 
-                        const allProjectTeachers = await db.getProjectTeachers();
-                        const projectTeachers = allProjectTeachers.filter(pt => pt.projectId === projectData.id);
-                        const allTeachers = await db.getTeachers();
-                        const allRoles = await db.getTeacherRoles();
-                        const directorRoles = allRoles.filter(r => r.name.toLowerCase().includes('director')).map(r => r.id);
-                        
-                        const assignedDirectors = projectTeachers
-                            .filter(pt => directorRoles.includes(pt.roleId))
-                            .map(pt => allTeachers.find(t => t.id === pt.teacherId))
-                            .filter((t): t is Teacher => !!t);
+            const allProjectStudents = await db.getProjectStudents(studentData ? [studentData] : undefined);
+            const linksForStudent = allProjectStudents.filter(ps => ps.studentId === user.studentId);
 
-                        setDirectors(assignedDirectors);
-                    }
-                }
-            }
+            const directorRoles = allRoles
+                .filter(r => r.name.toLowerCase().includes('director') || r.name.toLowerCase().includes('tutor'))
+                .map(r => r.id);
+
+            const resolvedItems: StudentProjectItem[] = linksForStudent
+                .map(link => {
+                    const proj = allProjects.find(p => p.id === link.projectId);
+                    if (!proj) return null;
+
+                    const statusObj = allStatuses.find(s => s.id === proj.statusId) || null;
+                    const programObj = allPrograms.find(pr => pr.id === (link.programId || proj.programId || studentData?.programId));
+                    const assignedDirectors = allProjectTeachers
+                        .filter(pt => pt.projectId === proj.id && directorRoles.includes(pt.roleId))
+                        .map(pt => allTeachers.find(t => t.id === pt.teacherId))
+                        .filter((t): t is Teacher => !!t);
+
+                    return {
+                        project: proj,
+                        status: statusObj,
+                        programName: programObj?.name || 'N/A',
+                        directors: assignedDirectors
+                    };
+                })
+                .filter((item): item is StudentProjectItem => !!item)
+                .sort((a, b) => new Date(b.project.presentationDate || 0).getTime() - new Date(a.project.presentationDate || 0).getTime());
+
+            setProjectItems(resolvedItems);
         };
         
         loadViewData();
     }, [user]);
+
+    const currentItem = projectItems[0] || null;
+    const historicalItems = projectItems.slice(1);
 
     return (
         <div className="min-h-screen bg-gray-100 font-sans">
@@ -72,27 +95,30 @@ export const StudentProjectViewPage: React.FC = () => {
                         <p className="text-uninunez-ash text-sm font-medium mt-2">Consulta el progreso institucional de tu proyecto de grado.</p>
                     </div>
 
-                    {project ? (
+                    {currentItem ? (
                         <div className="p-8 md:p-12 space-y-10">
                             <div>
-                                <h3 className="text-[10px] font-black text-uninunez-ash uppercase tracking-[0.2em] mb-3">Título Radicado</h3>
-                                <p className="text-xl md:text-2xl font-black text-uninunez-onix font-display leading-tight">{project.title}</p>
+                                <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                                    <h3 className="text-[10px] font-black text-uninunez-ash uppercase tracking-[0.2em]">Título Radicado</h3>
+                                    <span className="text-[10px] font-black text-uninunez-teal uppercase">{currentItem.programName}</span>
+                                </div>
+                                <p className="text-xl md:text-2xl font-black text-uninunez-onix font-display leading-tight">{currentItem.project.title}</p>
                             </div>
 
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-10">
                                 <div>
                                     <h3 className="text-[10px] font-black text-uninunez-ash uppercase tracking-[0.2em] mb-3">Estado del Proceso</h3>
-                                    {status && (
+                                    {currentItem.status && (
                                         <span className="inline-flex items-center px-4 py-2 text-sm font-black rounded-xl bg-uninunez-teal/10 text-uninunez-teal uppercase tracking-widest">
-                                            {status.name}
+                                            {currentItem.status.name}
                                         </span>
                                     )}
                                 </div>
                                 <div>
                                     <h3 className="text-[10px] font-black text-uninunez-ash uppercase tracking-[0.2em] mb-3">Dirección Académica</h3>
-                                    {directors.length > 0 ? (
+                                    {currentItem.directors.length > 0 ? (
                                         <ul className="space-y-2">
-                                        {directors.map(d => (
+                                        {currentItem.directors.map(d => (
                                             <li key={d.id} className="text-sm font-bold text-uninunez-onix flex items-center gap-2">
                                                 <div className="w-1.5 h-1.5 rounded-full bg-uninunez-orange"></div>
                                                 {d.name}
@@ -105,7 +131,7 @@ export const StudentProjectViewPage: React.FC = () => {
                                 </div>
                             </div>
 
-                            {project.filesUrl && (
+                            {currentItem.project.filesUrl && (
                                 <div className="pt-8 border-t border-gray-100">
                                     <div className="bg-uninunez-teal/5 border-2 border-dashed border-uninunez-teal/20 p-6 rounded-2xl flex flex-col md:flex-row items-center justify-between gap-6">
                                         <div className="text-center md:text-left">
@@ -113,7 +139,7 @@ export const StudentProjectViewPage: React.FC = () => {
                                             <p className="text-xs text-uninunez-ash font-medium mt-1">Accede a los archivos y documentación cargada en el repositorio.</p>
                                         </div>
                                         <a 
-                                            href={project.filesUrl} 
+                                            href={currentItem.project.filesUrl} 
                                             target="_blank" 
                                             rel="noopener noreferrer" 
                                             className="bg-uninunez-teal text-white px-8 py-3 rounded-xl text-[10px] font-black uppercase tracking-widest shadow-lg hover:bg-uninunez-tealLight transition-all active:scale-95"
@@ -127,10 +153,49 @@ export const StudentProjectViewPage: React.FC = () => {
                             <div className="bg-gray-50 p-6 rounded-2xl border border-gray-100">
                                 <h3 className="text-[10px] font-black text-uninunez-ash uppercase tracking-[0.2em] mb-4">Resumen de Calificaciones</h3>
                                 <div className="flex items-end gap-2">
-                                    <span className="text-4xl font-black text-uninunez-onix font-display">{project.finalGrade?.toFixed(2) || '0.00'}</span>
+                                    <span className="text-4xl font-black text-uninunez-onix font-display">{currentItem.project.finalGrade?.toFixed(2) || '0.00'}</span>
                                     <span className="text-[10px] font-bold text-gray-400 uppercase mb-1.5">Nota Definitiva</span>
                                 </div>
                             </div>
+
+                            {historicalItems.length > 0 && (
+                                <div className="pt-8 border-t border-gray-100 space-y-4">
+                                    <h3 className="text-[10px] font-black text-uninunez-ash uppercase tracking-[0.2em]">
+                                        Historial de Proyectos Previos ({historicalItems.length})
+                                    </h3>
+                                    <div className="space-y-3">
+                                        {historicalItems.map(item => (
+                                            <div key={item.project.id} className="bg-gray-50 p-5 rounded-2xl border border-gray-100 space-y-2">
+                                                <div className="flex flex-wrap justify-between items-start gap-2">
+                                                    <p className="text-sm font-black text-uninunez-onix">{item.project.title}</p>
+                                                    <span className="px-2.5 py-1 text-[9px] font-black rounded-lg bg-uninunez-teal/10 text-uninunez-teal uppercase">
+                                                        {item.status?.name || 'Registrado'}
+                                                    </span>
+                                                </div>
+                                                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-bold text-uninunez-ash uppercase">
+                                                    <span className="text-uninunez-teal">{item.programName}</span>
+                                                    <span>Radicación: {item.project.presentationDate || 'Sin fecha'}</span>
+                                                    <span className="text-uninunez-orange font-black">
+                                                        Nota: {item.project.finalGrade?.toFixed(2) || '---'}
+                                                    </span>
+                                                </div>
+                                                {item.project.filesUrl && (
+                                                    <div className="pt-1">
+                                                        <a
+                                                            href={item.project.filesUrl}
+                                                            target="_blank"
+                                                            rel="noopener noreferrer"
+                                                            className="text-[10px] font-black text-uninunez-teal hover:underline uppercase tracking-wider"
+                                                        >
+                                                            Ver Documentación →
+                                                        </a>
+                                                    </div>
+                                                )}
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
                         </div>
                     ) : (
                         <div className="p-12 text-center">
